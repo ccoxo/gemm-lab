@@ -1,0 +1,19 @@
+# Build outputs
+build/
+build-host/
+build-android/
+
+# Benchmark logs
+logs/
+
+# Model weights (large binaries)
+*.bin
+*.gguf
+*.safetensors
+*.pt
+*.pth
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
