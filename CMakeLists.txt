@@ -28,3 +28,11 @@ add_executable(test_ops
 )
 target_include_directories(test_ops PRIVATE include)
 target_compile_options(test_ops PRIVATE ${MINI_LLM_FLAGS})
+
+add_executable(test_model
+    tests/test_model.cpp
+    src/model.cpp
+    src/ops/ops_f32.cpp
+)
+target_include_directories(test_model PRIVATE include)
+target_compile_options(test_model PRIVATE ${MINI_LLM_FLAGS})

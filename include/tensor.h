@@ -140,7 +140,7 @@ struct Tensor {
         return static_cast<const T*>(data);
     }
 
-    //5. 零拷贝切出 2d 矩阵
+    //5. 从 2D 矩阵零拷贝切出第 r 行（返回 1D 视图，与原矩阵共享内存）
     Tensor row(int64_t r) const {
         assert(ndim == 2 && r >= 0 && r < shape[0]);
         assert(data != nullptr && shape[1] >= 0);
