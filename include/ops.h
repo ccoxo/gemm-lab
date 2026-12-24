@@ -10,6 +10,11 @@ namespace mini_llm {
 //   - 允许 out 与 x 指向同一块内存（原地计算）
 void rmsnorm_f32(const Tensor& x, const Tensor& weight, Tensor& out, float eps = 1e-5f);
 
+// 控制 gemv_f32 的计算后端与线程数（用于消融实验：scalar vs SIMD，单线程 vs 多线程）
+void set_gemv_config(bool use_simd, int num_threads);
+const char* gemv_backend_name();
+int gemv_num_threads();
+
 // GEMV（矩阵-向量乘法）: out[r] = sum_{c=0}^{in_dim-1} w[r, c] * x[c]
 // 要求：
 //   - w 为 2D FP32 Tensor，形状 [out_dim, in_dim]（行优先，与 PyTorch nn.Linear 一致）

@@ -5,7 +5,119 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
+
 namespace mini_llm {
+
+static bool g_gemv_use_simd = true;
+static int g_gemv_num_threads = 1;
+
+void set_gemv_config(bool use_simd, int num_threads) {
+    g_gemv_use_simd = use_simd;
+    g_gemv_num_threads = (num_threads >= 1) ? num_threads : 1;
+}
+
+const char* gemv_backend_name() {
+    if (!g_gemv_use_simd) return "scalar";
+#if defined(__ARM_NEON)
+    return "neon_f32";
+#elif defined(__AVX2__) && defined(__FMA__)
+    return "avx2_fma";
+#else
+    return "scalar_fallback";
+#endif
+}
+
+int gemv_num_threads() {
+    return g_gemv_num_threads;
+}
+
+static inline float dot_f32_scalar(const float* w, const float* x, int64_t n) {
+    float acc = 0.0f;
+    for (int64_t c = 0; c < n; ++c) {
+        acc += w[c] * x[c];
+    }
+    return acc;
+}
+
+#if defined(__ARM_NEON)
+static inline float dot_f32_neon(const float* w, const float* x, int64_t n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f);
+    float32x4_t acc3 = vdupq_n_f32(0.0f);
+
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(w + i),      vld1q_f32(x + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(w + i + 4),  vld1q_f32(x + i + 4));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(w + i + 8),  vld1q_f32(x + i + 8));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(w + i + 12), vld1q_f32(x + i + 12));
+    }
+    float32x4_t acc = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+
+    for (; i + 4 <= n; i += 4) {
+        acc = vfmaq_f32(acc, vld1q_f32(w + i), vld1q_f32(x + i));
+    }
+
+    float sum = vaddvq_f32(acc);
+    for (; i < n; ++i) {
+        sum += w[i] * x[i];
+    }
+    return sum;
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+static inline float dot_f32_avx2(const float* w, const float* x, int64_t n) {
+    // 4 组独立累加器打破 FMA 延迟链（每轮 32 个 float）
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i),      _mm256_loadu_ps(x + i),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),  _mm256_loadu_ps(x + i + 8),  acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24), _mm256_loadu_ps(x + i + 24), acc3);
+    }
+    __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), acc);
+    }
+
+    // 256-bit 水平求和
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 sum4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(sum4);
+    __m128 sum2 = _mm_add_ps(sum4, shuf);
+    shuf = _mm_movehl_ps(shuf, sum2);
+    float sum = _mm_cvtss_f32(_mm_add_ss(sum2, shuf));
+
+    for (; i < n; ++i) {
+        sum += w[i] * x[i];
+    }
+    return sum;
+}
+#endif
+
+static inline float dot_f32_dispatch(const float* w, const float* x, int64_t n) {
+    if (!g_gemv_use_simd) {
+        return dot_f32_scalar(w, x, n);
+    }
+#if defined(__ARM_NEON)
+    return dot_f32_neon(w, x, n);
+#elif defined(__AVX2__) && defined(__FMA__)
+    return dot_f32_avx2(w, x, n);
+#else
+    return dot_f32_scalar(w, x, n);
+#endif
+}
 
 void rmsnorm_f32(const Tensor& x, const Tensor& weight, Tensor& out, float eps) {
     // 步骤：
@@ -56,12 +168,10 @@ void gemv_f32(const Tensor& w, const Tensor& x, Tensor& out) {
     const float* wp = w.ptr<float>();
     const float* xp = x.ptr<float>();
     float* op = out.ptr<float>();
+
+    #pragma omp parallel for schedule(static) num_threads(g_gemv_num_threads) if(g_gemv_num_threads > 1 && out_dim >= 64)
     for (int64_t r = 0; r < out_dim; ++r) {
-        float acc = 0.0f;
-        for (int64_t c = 0; c < in_dim; ++c) {
-            acc += wp[r * in_dim + c] * xp[c];
-        }
-        op[r] = acc;
+        op[r] = dot_f32_dispatch(wp + r * in_dim, xp, in_dim);
     }
 }
 
@@ -193,6 +303,75 @@ void add_f32(const Tensor& a, const Tensor& b, Tensor& out) {
     }
 }
 
+static inline void axpy_f32_scalar(float* out, const float* v, float w, int64_t n) {
+    for (int64_t d = 0; d < n; ++d) {
+        out[d] += w * v[d];
+    }
+}
+
+#if defined(__ARM_NEON)
+static inline void axpy_f32_neon(float* out, const float* v, float w, int64_t n) {
+    int64_t d = 0;
+    const float32x4_t wv = vdupq_n_f32(w);
+    for (; d + 16 <= n; d += 16) {
+        float32x4_t acc0 = vld1q_f32(out + d);
+        float32x4_t acc1 = vld1q_f32(out + d + 4);
+        float32x4_t acc2 = vld1q_f32(out + d + 8);
+        float32x4_t acc3 = vld1q_f32(out + d + 12);
+        acc0 = vfmaq_f32(acc0, vld1q_f32(v + d),      wv);
+        acc1 = vfmaq_f32(acc1, vld1q_f32(v + d + 4),  wv);
+        acc2 = vfmaq_f32(acc2, vld1q_f32(v + d + 8),  wv);
+        acc3 = vfmaq_f32(acc3, vld1q_f32(v + d + 12), wv);
+        vst1q_f32(out + d,      acc0);
+        vst1q_f32(out + d + 4,  acc1);
+        vst1q_f32(out + d + 8,  acc2);
+        vst1q_f32(out + d + 12, acc3);
+    }
+    for (; d + 4 <= n; d += 4) {
+        const float32x4_t acc = vld1q_f32(out + d);
+        vst1q_f32(out + d, vfmaq_f32(acc, vld1q_f32(v + d), wv));
+    }
+    for (; d < n; ++d) {
+        out[d] += w * v[d];
+    }
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+static inline void axpy_f32_avx2(float* out, const float* v, float w, int64_t n) {
+    const __m256 wv = _mm256_set1_ps(w);
+    int64_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        __m256 o0 = _mm256_loadu_ps(out + d);
+        __m256 o1 = _mm256_loadu_ps(out + d + 8);
+        o0 = _mm256_fmadd_ps(_mm256_loadu_ps(v + d),     wv, o0);
+        o1 = _mm256_fmadd_ps(_mm256_loadu_ps(v + d + 8), wv, o1);
+        _mm256_storeu_ps(out + d,     o0);
+        _mm256_storeu_ps(out + d + 8, o1);
+    }
+    for (; d + 8 <= n; d += 8) {
+        __m256 o = _mm256_loadu_ps(out + d);
+        o = _mm256_fmadd_ps(_mm256_loadu_ps(v + d), wv, o);
+        _mm256_storeu_ps(out + d, o);
+    }
+    for (; d < n; ++d) {
+        out[d] += w * v[d];
+    }
+}
+#endif
+
+static inline void axpy_f32_dispatch(float* out, const float* v, float w, int64_t n) {
+    if (!g_gemv_use_simd) {
+        axpy_f32_scalar(out, v, w, n);
+        return;
+    }
+#if defined(__ARM_NEON)
+    axpy_f32_neon(out, v, w, n);
+#elif defined(__AVX2__) && defined(__FMA__)
+    axpy_f32_avx2(out, v, w, n);
+#else
+    axpy_f32_scalar(out, v, w, n);
+#endif
+}
+
 void attention_decode_f32(const Tensor& q,
                           const Tensor& k_cache,
                           const Tensor& v_cache,
@@ -230,36 +409,42 @@ void attention_decode_f32(const Tensor& q,
     const float* kp = k_cache.ptr<float>();
     const float* vp = v_cache.ptr<float>();
     float* op = out.ptr<float>();
-    float* scores = scores_buf.ptr<float>();
+    const bool use_parallel = (g_gemv_num_threads > 1 && seq_len >= 64);
 
-    Tensor score_view = Tensor::from_1d(scores, seq_len, DType::FP32);
-
+    // 关键并发安全点：多线程并行不同 head 时，不能共享同一个 scores_buf！
+    // 每个线程复用各自的 thread_local 工作区，既无数据竞争又零热路径 malloc。
+    #pragma omp parallel for schedule(static) num_threads(g_gemv_num_threads) if(use_parallel)
     for (int64_t h = 0; h < n_heads; ++h) {
+        float* scores = nullptr;
+        if (use_parallel) {
+            thread_local std::vector<float> tls_scores;
+            if (static_cast<int64_t>(tls_scores.size()) < seq_len) {
+                tls_scores.resize(static_cast<size_t>(seq_len));
+            }
+            scores = tls_scores.data();
+        } else {
+            scores = scores_buf.ptr<float>();
+        }
+
         const int64_t kv_h = h / group_size;
         const float* qh = qp + h * head_dim;
 
-        // a) scores[t] = dot(q[h], k_cache[t, kv_h]) / sqrt(head_dim), t = 0..pos
+        // a) scores[t] = dot(q[h], k_cache[t, kv_h]) / sqrt(head_dim)
         for (int64_t t = 0; t < seq_len; ++t) {
             const float* kh = kp + t * kv_dim + kv_h * head_dim;
-            float dot = 0.0f;
-            for (int64_t d = 0; d < head_dim; ++d) {
-                dot += qh[d] * kh[d];
-            }
-            scores[t] = dot * scale;
+            scores[t] = dot_f32_dispatch(qh, kh, head_dim) * scale;
         }
 
-        // b) 复用 softmax_f32（原地）得到注意力权重
+        // b) 原地 Softmax
+        Tensor score_view = Tensor::from_1d(scores, seq_len, DType::FP32);
         softmax_f32(score_view, score_view);
 
-        // c) out[h] = sum_t scores[t] * v_cache[t, kv_h]
+        // c) out[h] = sum_t scores[t] * v_cache[t, kv_h]（向量化 axpy）
         float* oh = op + h * head_dim;
         std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
         for (int64_t t = 0; t < seq_len; ++t) {
             const float* vh = vp + t * kv_dim + kv_h * head_dim;
-            const float w = scores[t];
-            for (int64_t d = 0; d < head_dim; ++d) {
-                oh[d] += w * vh[d];
-            }
+            axpy_f32_dispatch(oh, vh, scores[t], head_dim);
         }
     }
 }

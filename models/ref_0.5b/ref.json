@@ -1,0 +1,83 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "prompt": "The capital of France is",
+  "prompt_ids": [
+    785,
+    6722,
+    315,
+    9625,
+    374
+  ],
+  "gen_ids": [
+    12095,
+    13,
+    1084,
+    374,
+    279,
+    7772,
+    3283,
+    304,
+    4505,
+    323,
+    279,
+    4843,
+    7772,
+    3283,
+    304,
+    279
+  ],
+  "gen_text": " Paris. It is the largest city in Europe and the third largest city in the",
+  "step0_top10": [
+    {
+      "id": 12095,
+      "logit": 17.217287063598633,
+      "piece": " Paris"
+    },
+    {
+      "id": 32671,
+      "logit": 16.319637298583984,
+      "piece": " ______"
+    },
+    {
+      "id": 510,
+      "logit": 15.695463180541992,
+      "piece": ":\n"
+    },
+    {
+      "id": 1447,
+      "logit": 15.571098327636719,
+      "piece": ":\n\n"
+    },
+    {
+      "id": 1304,
+      "logit": 15.386900901794434,
+      "piece": " __"
+    },
+    {
+      "id": 30743,
+      "logit": 15.303558349609375,
+      "piece": " ____"
+    },
+    {
+      "id": 7407,
+      "logit": 15.277217864990234,
+      "piece": " located"
+    },
+    {
+      "id": 279,
+      "logit": 15.048238754272461,
+      "piece": " the"
+    },
+    {
+      "id": 320,
+      "logit": 14.687639236450195,
+      "piece": " ("
+    },
+    {
+      "id": 508,
+      "logit": 14.5589017868042,
+      "piece": " ["
+    }
+  ],
+  "step0_logits_f32": "models/ref_0.5b/step0_logits.f32"
+}

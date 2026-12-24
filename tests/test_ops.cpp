@@ -139,6 +139,47 @@ static void test_gemv() {
     std::cout << "[PASS] gemv_f32 passed!\n";
 }
 
+static void test_gemv_backends() {
+    const int64_t in_dims[] = {1, 3, 7, 15, 16, 17, 31, 32, 33, 288};
+    constexpr int64_t out_dim = 129; // 非整齐行数，检验 OpenMP 静态切分边界
+
+    for (bool use_simd : {false, true}) {
+        for (int threads : {1, 4}) {
+            set_gemv_config(use_simd, threads);
+            for (int64_t in_dim : in_dims) {
+                AlignedBuffer bw(static_cast<size_t>(out_dim * in_dim) * sizeof(float));
+                AlignedBuffer bx(static_cast<size_t>(in_dim) * sizeof(float));
+                AlignedBuffer bo(static_cast<size_t>(out_dim) * sizeof(float));
+
+                float* wp = static_cast<float*>(bw.data());
+                float* xp = static_cast<float*>(bx.data());
+                for (int64_t i = 0; i < out_dim * in_dim; ++i) {
+                    wp[i] = std::sin(static_cast<float>(i) * 0.03f);
+                }
+                for (int64_t c = 0; c < in_dim; ++c) {
+                    xp[c] = std::cos(static_cast<float>(c) * 0.07f);
+                }
+
+                Tensor w = Tensor::from_2d(bw.data(), out_dim, in_dim, DType::FP32);
+                Tensor x = Tensor::from_1d(bx.data(), in_dim, DType::FP32);
+                Tensor o = Tensor::from_1d(bo.data(), out_dim, DType::FP32);
+                gemv_f32(w, x, o);
+
+                const float* op = o.ptr<float>();
+                for (int64_t r = 0; r < out_dim; ++r) {
+                    double ref = 0.0;
+                    for (int64_t c = 0; c < in_dim; ++c) {
+                        ref += static_cast<double>(wp[r * in_dim + c]) * xp[c];
+                    }
+                    assert(approx_eq(op[r], static_cast<float>(ref), 1e-3f));
+                }
+            }
+        }
+    }
+    set_gemv_config(true, 1);
+    std::cout << "[PASS] gemv_f32 backends (scalar/SIMD x 1T/4T + tail sizes) passed!\n";
+}
+
 static void test_gemm() {
     // 1. 手工可心算用例：(2,3) @ (3,2) = (2,2)
     //    w = [[1,2,3], [4,5,6]]
@@ -671,15 +712,60 @@ static void test_attention_decode() {
     std::cout << "[PASS] attention_decode_f32 passed!\n";
 }
 
+static void test_attention_decode_parallel() {
+    // 校验 Qwen2.5-0.5B 长上下文（seq_len = 256 >= 64）多线程无 scores 数据竞争，且 scalar/SIMD 一致
+    constexpr int64_t n_heads = 14, n_kv_heads = 2, head_dim = 64;
+    constexpr int64_t max_seq = 256, pos = 255;
+    constexpr int64_t kv_dim = n_kv_heads * head_dim;
+
+    AlignedBuffer bq(n_heads * head_dim * sizeof(float));
+    AlignedBuffer bk(max_seq * kv_dim * sizeof(float));
+    AlignedBuffer bv(max_seq * kv_dim * sizeof(float));
+    AlignedBuffer bref(n_heads * head_dim * sizeof(float));
+    AlignedBuffer bo(n_heads * head_dim * sizeof(float));
+    AlignedBuffer bs(max_seq * sizeof(float));
+
+    float* qp = static_cast<float*>(bq.data());
+    float* kp = static_cast<float*>(bk.data());
+    float* vp = static_cast<float*>(bv.data());
+    for (int64_t i = 0; i < n_heads * head_dim; ++i) qp[i] = std::sin(static_cast<float>(i) * 0.11f);
+    for (int64_t i = 0; i < max_seq * kv_dim; ++i) {
+        kp[i] = std::cos(static_cast<float>(i) * 0.03f);
+        vp[i] = std::sin(static_cast<float>(i) * 0.05f);
+    }
+
+    Tensor q = Tensor::from_2d(bq.data(), n_heads, head_dim, DType::FP32);
+    Tensor kc = Tensor::from_2d(bk.data(), max_seq, kv_dim, DType::FP32);
+    Tensor vc = Tensor::from_2d(bv.data(), max_seq, kv_dim, DType::FP32);
+    Tensor ref = Tensor::from_2d(bref.data(), n_heads, head_dim, DType::FP32);
+    Tensor o = Tensor::from_2d(bo.data(), n_heads, head_dim, DType::FP32);
+    Tensor scores = Tensor::from_1d(bs.data(), max_seq, DType::FP32);
+
+    set_gemv_config(false, 1);
+    attention_decode_f32(q, kc, vc, pos, ref, scores);
+
+    for (bool simd : {false, true}) {
+        set_gemv_config(simd, 4);
+        attention_decode_f32(q, kc, vc, pos, o, scores);
+        for (int64_t i = 0; i < n_heads * head_dim; ++i) {
+            assert(approx_eq(o.ptr<float>()[i], ref.ptr<float>()[i], 1e-4f));
+        }
+    }
+    set_gemv_config(true, 1);
+    std::cout << "[PASS] attention_decode_f32 parallel (4T + SIMD) passed!\n";
+}
+
 int main() {
     test_rmsnorm();
     test_gemv();
+    test_gemv_backends();
     test_gemm();
     test_softmax();
     test_swiglu();
     test_rope();
     test_add();
     test_attention_decode();
+    test_attention_decode_parallel();
     std::cout << "[PASS] All ops tests passed!\n";
     return 0;
 }

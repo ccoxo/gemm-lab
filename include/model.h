@@ -19,6 +19,7 @@ struct ModelConfig {
     int64_t max_seq_len = 0;       // KV Cache 最大上下文长度
     float rms_norm_eps = 1e-6f;    // Qwen2.5 为 1e-6f，LLaMA2 为 1e-5f
     float rope_theta = 1000000.0f; // Qwen2.5 为 1e6f，LLaMA2 为 1e4f
+    DType weight_dtype = DType::FP32; // FP32 或 INT8(Q8_0)
 
     int64_t head_dim() const {
         assert(n_heads > 0 && dim % n_heads == 0);
@@ -83,13 +84,37 @@ struct RunState {
     void allocate(const ModelConfig& cfg);
 };
 
+// 单步/多步累计的算子耗时画像（传给 forward_token_f32 即可统计，nullptr 表示零开销关闭）
+struct StepProfile {
+    double embed_ms = 0.0;
+    double rmsnorm_ms = 0.0;
+    double qkv_gemv_ms = 0.0;
+    double qkv_bias_ms = 0.0;
+    double rope_ms = 0.0;
+    double attn_ms = 0.0;
+    double wo_gemv_ms = 0.0;
+    double ffn_gemv_ms = 0.0;
+    double swiglu_ms = 0.0;
+    double residual_ms = 0.0;
+    double lm_head_ms = 0.0;
+    int64_t steps = 0;
+
+    double total_ms() const {
+        return embed_ms + rmsnorm_ms + qkv_gemv_ms + qkv_bias_ms + rope_ms +
+               attn_ms + wo_gemv_ms + ffn_gemv_ms + swiglu_ms + residual_ms + lm_head_ms;
+    }
+
+    void print(size_t model_bytes, DType weight_dtype = DType::FP32) const;
+};
+
 // 执行单 token 前向推理：更新 kv 第 pos 行，并把输出 logits 写入 state.logits
 void forward_token_f32(const ModelConfig& cfg,
                        const ModelWeights& weights,
                        KVCache& kv,
                        RunState& state,
                        int64_t token_id,
-                       int64_t pos);
+                       int64_t pos,
+                       StepProfile* prof = nullptr);
 
 // 贪心采样：返回 logits 中最大值所在的下标
 int64_t argmax_f32(const Tensor& logits);
